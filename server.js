@@ -14,6 +14,7 @@ const wss = new WebSocketServer({ server });
 
 let activeTikTokConn = null;
 let currentUsername = '';
+let isTikTokConnected = false;
 
 function broadcast(payload) {
   const msg = JSON.stringify(payload);
@@ -22,10 +23,15 @@ function broadcast(payload) {
   });
 }
 
-function connectToTikTok(rawUsername) {
+function connectToTikTok(rawUsername, forceReconnect = false) {
   const username = String(rawUsername || '').replace(/^@/, '').trim();
   if (!username) return;
-  if (activeTikTokConn && currentUsername === username) return;
+
+  // Chỉ bỏ qua nếu ĐANG kết nối thành công đúng kênh đó và không ép nối lại
+  if (activeTikTokConn && isTikTokConnected && currentUsername === username && !forceReconnect) {
+    broadcast({ event: 'status', connected: true, username });
+    return;
+  }
 
   if (activeTikTokConn) {
     try { activeTikTokConn.disconnect(); } catch (e) {}
@@ -33,6 +39,8 @@ function connectToTikTok(rawUsername) {
   }
 
   currentUsername = username;
+  isTikTokConnected = false;
+
   const tiktokLive = new WebcastPushConnection(username, {
     processInitialData: false,
     enableExtendedGiftInfo: true
@@ -40,10 +48,12 @@ function connectToTikTok(rawUsername) {
 
   tiktokLive.connect()
     .then((state) => {
+      isTikTokConnected = true;
       console.log(`Đã nối phòng Live @${username} (Room: ${state.roomId})`);
       broadcast({ event: 'status', connected: true, username, roomId: state.roomId });
     })
     .catch((err) => {
+      isTikTokConnected = false;
       console.error(`Lỗi kết nối @${username}:`, err.message);
       broadcast({ event: 'status', connected: false, username, error: err.message });
     });
@@ -66,24 +76,37 @@ function connectToTikTok(rawUsername) {
       event: 'gift',
       user: data.nickname || data.uniqueId || 'Người xem',
       giftName: data.giftName || 'Quà tặng',
+      diamondCount,
+      repeatCount,
       coins: totalCoins
     });
+  });
+
+  tiktokLive.on('disconnected', () => {
+    isTikTokConnected = false;
+    broadcast({ event: 'status', connected: false, username, error: 'Phòng Live đã ngắt kết nối' });
   });
 
   activeTikTokConn = tiktokLive;
 }
 
 wss.on('connection', (ws) => {
+  console.log('Client game đã kết nối WebSocket');
+  ws.send(JSON.stringify({ event: 'hello', message: 'Connected to Grand Prix Server' }));
+
   ws.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
       if (msg.action === 'join_tiktok' && msg.tiktokUsername) {
-        connectToTikTok(msg.tiktokUsername);
+        connectToTikTok(msg.tiktokUsername, true);
+      } else if (msg.action === 'ping') {
+        ws.send(JSON.stringify({ event: 'pong' }));
       }
     } catch (e) {}
   });
 });
 
+// Cổng nhận Webhook trực tiếp từ TikFinity (nếu dùng TikFinity bắn sang)
 app.all('/tiktok-event', (req, res) => {
   const data = { ...req.query, ...req.body };
   const type = String(data.type || data.event || '').toLowerCase();
@@ -101,9 +124,8 @@ app.all('/tiktok-event', (req, res) => {
 });
 
 app.get('/', (req, res) => {
-  res.send(`TikTok Grand Prix Server running. Active user: ${currentUsername || 'None'}`);
+  res.send(`TikTok Grand Prix Server running. Active user: ${currentUsername || 'None'} (${isTikTokConnected ? 'LIVE' : 'IDLE'})`);
 });
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => console.log('Server running on port', PORT));
-  
